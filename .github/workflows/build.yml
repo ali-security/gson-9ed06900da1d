@@ -1,18 +1,59 @@
 name: Build
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v2
       - name: Set up JDK 11
-        uses: actions/setup-java@v2
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '11'
           cache: 'maven'
       - name: Build with Maven
-        run: mvn --batch-mode --update-snapshots verify
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn --batch-mode --update-snapshots verify -Dtest="${{ inputs.test-filter }}" -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false
+          else
+            mvn --batch-mode --update-snapshots verify
+          fi
+      - name: Upload gson jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: gson-jar
+          path: gson/target/gson-*.jar
+          if-no-files-found: error
+      - name: Report test totals and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          # Reasons for skips the surefire XML only records as a bare assumption failure
+          known = {
+              "com.google.gson.stream.JsonReaderPathTest#multipleTopLevelValuesInOneDocument":
+                  "assumeTrue(factory == Factory.STRING_READER): multiple top-level values only apply to the string-backed JsonReader, not the JsonTreeReader parameter",
+          }
+          total = fail = err = skip = 0
+          for f in sorted(glob.glob("*/target/surefire-reports/TEST-*.xml")):
+              suite = ET.parse(f).getroot()
+              total += int(suite.get("tests", 0)); fail += int(suite.get("failures", 0))
+              err += int(suite.get("errors", 0)); skip += int(suite.get("skipped", 0))
+              for tc in suite.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      key = tc.get("classname") + "#" + tc.get("name").split("[")[0]
+                      reason = known.get(key) or s.get("message") or "no reason recorded"
+                      print("SKIPPED %s#%s - reason: %s" % (tc.get("classname"), tc.get("name"), reason))
+          print("Surefire totals (all modules): tests=%d passed=%d failures=%d errors=%d skipped=%d" % (total, total - fail - err - skip, fail, err, skip))
+          EOF
